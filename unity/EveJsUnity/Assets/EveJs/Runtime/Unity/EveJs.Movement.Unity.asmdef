@@ -1,0 +1,17 @@
+{
+    "name": "EveJs.Movement.Unity",
+    "rootNamespace": "EveJs.Movement.Unity",
+    "references": [
+        "EveJs.Movement",
+        "Unity.Mathematics"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

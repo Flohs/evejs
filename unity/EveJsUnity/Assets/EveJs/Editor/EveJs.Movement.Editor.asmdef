@@ -1,0 +1,20 @@
+{
+    "name": "EveJs.Movement.Editor",
+    "rootNamespace": "EveJs.Movement.Editor",
+    "references": [
+        "EveJs.Movement",
+        "EveJs.Movement.Unity",
+        "Unity.Mathematics"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}
