@@ -1,16 +1,20 @@
-# EveJS → Unity Movement Port
+# EveJS → Unity Space Simulation Port
 
-A Unity port of the EveJS server's ship movement simulation — the Destiny-style
-flight model (approach / align / orbit / keep-at-range / stop) and the full
-three-phase warp state machine, migrated from JavaScript to C# and verified
-against the original implementation with golden-value parity tests.
+A Unity port of the EveJS server's space simulation — the Destiny-style flight
+model (approach / align / orbit / keep-at-range / stop), the full three-phase
+warp state machine, missiles with swept-sphere collision, docking/undocking,
+stargate jumps with multi-system support, and the EVE damage + passive shield
+recharge model — migrated from JavaScript to C# and verified against the
+original implementation with golden-value parity tests.
 
 ```
 unity/
 ├── EveJsUnity/          Unity project (open this folder in Unity Hub)
 ├── tools/
-│   └── generateGoldens.js   Runs the ORIGINAL JS movement code in Node to
-│                            produce the golden values used by the C# tests
+│   ├── generateGoldens.js    Runs the ORIGINAL JS warp/movement module in Node
+│   └── generateGoldens2.js   Extracts the real function bodies from runtime.js
+│                             and damage.js by name and executes them for the
+│                             second golden set (steering, missiles, damage)
 └── README.md
 ```
 
@@ -48,9 +52,21 @@ The actual port. Engine-agnostic C# over `Unity.Mathematics.double3`
 | C# | Ported from |
 |---|---|
 | `MovementIntegrator` | `runtime.js` `integrateVelocityTowardTarget`, `applyDesiredVelocity`, `rotateDirectionToward`, align/tau formulas |
+| `MovementSteering` | `runtime.js` `advanceGotoMovement` / `advanceFollowMovement` / `advanceOrbitMovement` |
 | `WarpMath`, `WarpState` | `movement/warp/movementWarpState.js` (profile build, align gate, progress, stop distances) |
-| `SpaceSimulation` | movement portion of `runtime.js` scene tick + command handlers (`CmdGotoDirection`, `CmdOrbit`, `CmdFollowBall`, `CmdWarpToStuff`, …) |
+| `MissileMath` | `runtime.js` `advanceMissileMovement`, `resolveMissileSweptImpact` (relative swept-sphere collision, launch/expiry timing) |
+| `DamageModel` | `combat/damage.js` `applyDamageToEntity` (shield→armor→structure with per-type resonances) + `runtime.js` passive recharge curve (`advancePassiveRechargeRatio`) |
+| `StationAndGates`, docking/jump APIs | `runtime.js` `acceptDocking` (4 s accept delay), `buildUndockMovement`, `CmdStargateJump` essentials |
+| `SpaceSimulation` | space-domain portion of the `runtime.js` scene tick + command handlers (`CmdGotoDirection`, `CmdOrbit`, `CmdFollowBall`, `CmdWarpToStuff`, `CmdDock`, …) |
 | `EveMath`, `MovementConstants` | vector helpers and tuning constants |
+
+Entities carry a `SolarSystemId`; all interactions (orbit, follow, warp-to,
+dock, missile guidance) are enforced same-system, and `JumpStargate` transfers
+a ship between systems through linked gate pairs. Missiles are FOLLOW balls
+with a flight-time budget that impact via a relative swept-sphere test (no
+tunneling at 100 ms ticks); `MissileImpacted` / `MissileExpired` /
+`DockCompleted` / `StargateJumped` / `EntityDestroyed` events surface the
+outcomes.
 
 Key properties preserved from the server:
 - Velocity is an exponential lag toward the commanded velocity with
@@ -98,21 +114,29 @@ Key properties preserved from the server:
 
 `Assets/EveJs/Tests/Editor` contains:
 
-- **`MovementParityTests`** — assert against golden values produced by running
-  the *original JS implementation* (`tools/generateGoldens.js`, executed with
-  Node against `server/src/space/movement/warp/movementWarpState.js`). The port
-  matches to 1e-12: warp profiles (long + short), warp progress samples, the
-  velocity integrator, the align-to-warp gate, align-time formula, and
-  per-kind warp stop distances.
-- **`SpaceSimulationTests`** — behavioral: acceleration to max velocity,
-  exponential stop decay, orbit/keep-at-range convergence, full
-  align→activate→arrive warp flow, command rejection during warp, and
-  tick-rate independence of warp arrival.
+- **`MovementParityTests`** — golden values produced by running the *original
+  JS module* (`tools/generateGoldens.js` executes
+  `movement/warp/movementWarpState.js` in Node). The port matches to 1e-12:
+  warp profiles (long + short), warp progress samples, the velocity
+  integrator, the align-to-warp gate, align-time formula, and per-kind warp
+  stop distances.
+- **`ReferenceParityTests2`** — golden values produced by *extracting the real
+  function bodies* out of `runtime.js` / `combat/damage.js` by name and
+  executing them (`tools/generateGoldens2.js`): the turn model, multi-tick
+  GOTO/ORBIT/FOLLOW trajectories, missile swept impacts and full missile
+  flights (including the server's 0.1 m impact-position rounding quirk,
+  reproduced deliberately), the passive recharge curve, layered damage
+  application with resonances, and undock movement.
+- **`SpaceSimulationTests` / `SpaceSystemsTests`** — behavioral: acceleration,
+  stop decay, orbit/keep-at-range convergence, full align→activate→arrive warp
+  flow, tick-rate independence, dock accept/complete/reject, undock placement,
+  gate jumps and cross-system command rejection, missile hit/expiry through
+  the sim, shield-recharge tick composition, and destruction events.
 
 The suite (plus a benchmark) also runs on plain .NET with stubs — during
-development it was executed with .NET 8: **16/16 tests pass**, and simulating
+development it was executed with .NET 8: **35/35 tests pass**, and simulating
 **1,401 entities (400 ships + 1,000 drones + hub, all actively orbiting) costs
-~0.32 ms per 100 ms tick** — ~0.3% of one core, unoptimized and without Burst.
+~0.33 ms per 100 ms tick** — ~0.3% of one core, unoptimized and without Burst.
 
 ## What was intentionally NOT ported
 
@@ -122,12 +146,17 @@ development it was executed with .NET 8: **16/16 tests pass**, and simulating
   so this layer is unnecessary. Related emulator-only tunings are marked
   `[retail-client]` in `MovementConstants` (e.g. the 5 s warp decel grace is 0
   here — configurable via `SpaceSimulation.WarpDecelGraceMs`).
-- **Missiles** (swept-sphere collision), **docking/undocking/stargate-jump
-  transitions**, **NPC AI**: separate concerns; the movement core they sit on
-  is all here.
+- **Retail-protocol services** (macho-net packet marshaling, chat, market,
+  agents, skills, inventory, gateway/express servers): protocol emulation for
+  CCP's client and out-of-scope game services, not space simulation.
+- **NPC AI / dungeons / mission logic**: behavior layers that sit on top of the
+  movement + combat primitives that ARE here (orbit/follow/warp + missiles +
+  damage cover what those AIs call into).
 - **Fitting/dogma modifiers** (MWD/AB, webs, warp scramblers): the sim reads
   final stats from `ShipDefinition`; a modifier pipeline can layer on top by
-  swapping the `ShipMovementStats` on the entity at runtime.
+  swapping the `ShipMovementStats` / `DamageProfile` on the entity at runtime.
+- **Turrets/ewar**: only the missile weapon path is ported; turret hit math
+  (tracking, falloff) is a natural next chunk on top of `DamageModel`.
 
 ## License note
 

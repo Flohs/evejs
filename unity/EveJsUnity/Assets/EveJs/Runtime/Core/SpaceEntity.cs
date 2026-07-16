@@ -15,6 +15,10 @@ namespace EveJs.Movement
         public EntityKind Kind = EntityKind.Ship;
         public ShipMovementStats Stats = ShipMovementStats.Default;
 
+        /// <summary>Solar system this entity lives in. Entities only interact
+        /// (target, orbit, follow, dock, warp-to) within the same system.</summary>
+        public long SolarSystemId;
+
         public double3 Position;
         public double3 Velocity;
 
@@ -47,6 +51,29 @@ namespace EveJs.Movement
 
         public PendingWarp PendingWarp;
         public WarpState WarpState;
+
+        /// <summary>Set while a dock request is being serviced (runtime.js entity.pendingDock).
+        /// Movement is suspended until it completes.</summary>
+        public PendingDock PendingDock;
+
+        /// <summary>Station-side geometry (only meaningful for Station/Structure kinds).</summary>
+        public StationGeometry Station;
+
+        /// <summary>Stargate destination (only meaningful for Stargate kind).</summary>
+        public StargateLink Stargate;
+
+        /// <summary>Health pools and resonances. Default = indestructible (all zero capacities).</summary>
+        public DamageProfile Damage = DamageProfile.None;
+
+        /// <summary>Current health condition ratios (runtime.js conditionState).</summary>
+        public ConditionState Condition = ConditionState.Pristine;
+
+        // --- Missile lifecycle (Kind == Missile, Mode == Follow) ---
+        public double LaunchedAtMs;
+        public double ExpiresAtMs;
+        public bool PendingGeometryImpact;
+        public double PendingGeometryImpactAtMs;
+        public double3 PendingGeometryImpactPosition;
 
         /// <summary>Convenience: |velocity| in m/s.</summary>
         public double CurrentSpeed => math.length(Velocity);

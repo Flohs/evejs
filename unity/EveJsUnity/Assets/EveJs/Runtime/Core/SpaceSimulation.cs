@@ -33,7 +33,24 @@ namespace EveJs.Movement
         public event Action<SpaceEntity, WarpState> WarpActivated;
         public event Action<SpaceEntity, WarpState> WarpCompleted;
 
+        /// <summary>Ship finished the 4 s dock sequence and left space (entity is removed).</summary>
+        public event Action<SpaceEntity, long> DockCompleted;
+
+        /// <summary>Ship jumped through a stargate into another solar system.</summary>
+        public event Action<SpaceEntity, SpaceEntity> StargateJumped;
+
+        /// <summary>Missile geometry impact resolved (missile, target-or-null). Missile is removed after.</summary>
+        public event Action<SpaceEntity, SpaceEntity> MissileImpacted;
+
+        /// <summary>Missile flew past its flight time without hitting. Removed after.</summary>
+        public event Action<SpaceEntity> MissileExpired;
+
+        /// <summary>Structure reached zero through ApplyDamage. Entity is removed after.</summary>
+        public event Action<SpaceEntity, DamageResult> EntityDestroyed;
+
         public IReadOnlyList<SpaceEntity> Entities => _entities;
+
+        private readonly List<SpaceEntity> _pendingRemovals = new List<SpaceEntity>();
 
         public SpaceEntity GetEntityById(long id)
         {
@@ -45,7 +62,8 @@ namespace EveJs.Movement
             in ShipMovementStats stats,
             in double3 position,
             string name = "",
-            long preferredId = 0)
+            long preferredId = 0,
+            long solarSystemId = 0)
         {
             long id = preferredId > 0 ? preferredId : _nextEntityId;
             if (_entitiesById.ContainsKey(id))
@@ -64,6 +82,7 @@ namespace EveJs.Movement
                 Direction = MovementConstants.DefaultRight,
                 TargetPoint = position,
                 OrbitNormal = EveMath.Perpendicular(MovementConstants.DefaultRight),
+                SolarSystemId = solarSystemId,
             };
             _entitiesById.Add(id, entity);
             _entities.Add(entity);
@@ -97,7 +116,30 @@ namespace EveJs.Movement
             for (int i = 0; i < _entities.Count; i++)
             {
                 SpaceEntity entity = _entities[i];
+
+                DamageModel.TickPassiveShieldRecharge(entity, deltaSeconds);
+
+                // Docking suspends movement; complete after the 4 s accept delay
+                // (runtime.js: `if (entity.pendingDock) { ... continue; }`).
+                if (entity.PendingDock != null)
+                {
+                    if (NowMs >= entity.PendingDock.CompleteAtMs)
+                    {
+                        long stationId = entity.PendingDock.StationId;
+                        entity.PendingDock = null;
+                        _pendingRemovals.Add(entity);
+                        DockCompleted?.Invoke(entity, stationId);
+                    }
+                    continue;
+                }
+
                 AdvanceMovement(entity, deltaSeconds, NowMs);
+
+                if (entity.Kind == EntityKind.Missile)
+                {
+                    ResolveMissileLifecycle(entity);
+                    continue;
+                }
 
                 if (entity.PendingWarp != null)
                 {
@@ -119,6 +161,38 @@ namespace EveJs.Movement
                     }
                 }
             }
+
+            FlushPendingRemovals();
+        }
+
+        private void ResolveMissileLifecycle(SpaceEntity missile)
+        {
+            if (missile.PendingGeometryImpact && NowMs >= missile.PendingGeometryImpactAtMs)
+            {
+                SpaceEntity target = GetEntityById(missile.TargetEntityId);
+                _pendingRemovals.Add(missile);
+                MissileImpacted?.Invoke(missile, target);
+                return;
+            }
+
+            if (!missile.PendingGeometryImpact && missile.ExpiresAtMs > 0 && NowMs >= missile.ExpiresAtMs)
+            {
+                _pendingRemovals.Add(missile);
+                MissileExpired?.Invoke(missile);
+            }
+        }
+
+        private void FlushPendingRemovals()
+        {
+            if (_pendingRemovals.Count == 0)
+            {
+                return;
+            }
+            for (int i = 0; i < _pendingRemovals.Count; i++)
+            {
+                RemoveEntity(_pendingRemovals[i].Id);
+            }
+            _pendingRemovals.Clear();
         }
 
         // ------------------------------------------------------------------
@@ -133,97 +207,24 @@ namespace EveJs.Movement
                     MovementIntegrator.ApplyDesiredVelocity(entity, entity.Direction, 0.0, deltaSeconds);
                     break;
                 case BallMode.Goto:
-                    AdvanceGotoMovement(entity, deltaSeconds);
+                    MovementSteering.AdvanceGoto(entity, deltaSeconds);
                     break;
                 case BallMode.Follow:
-                    AdvanceFollowMovement(entity, GetEntityById(entity.TargetEntityId), deltaSeconds);
+                    if (entity.Kind == EntityKind.Missile)
+                    {
+                        MissileMath.AdvanceMissileMovement(
+                            entity, GetSameSystemEntity(entity, entity.TargetEntityId), deltaSeconds, nowMs);
+                        break;
+                    }
+                    MovementSteering.AdvanceFollow(entity, GetSameSystemEntity(entity, entity.TargetEntityId), deltaSeconds);
                     break;
                 case BallMode.Orbit:
-                    AdvanceOrbitMovement(entity, GetEntityById(entity.TargetEntityId), deltaSeconds);
+                    MovementSteering.AdvanceOrbit(entity, GetSameSystemEntity(entity, entity.TargetEntityId), deltaSeconds);
                     break;
                 case BallMode.Warp:
                     AdvanceWarpMovement(entity, deltaSeconds, nowMs);
                     break;
             }
-        }
-
-        /// <summary>runtime.js advanceGotoMovement.</summary>
-        private static void AdvanceGotoMovement(SpaceEntity entity, double deltaSeconds)
-        {
-            double3 desiredDirection = entity.CommandDirection();
-            double desiredSpeed = entity.Stats.MaxVelocityMs
-                * math.clamp(entity.SpeedFraction, 0.0, MovementConstants.MaxSubwarpSpeedFraction);
-            MovementIntegrator.ApplyDesiredVelocity(entity, desiredDirection, desiredSpeed, deltaSeconds);
-        }
-
-        /// <summary>runtime.js advanceFollowMovement (approach / keep-at-range).</summary>
-        private static void AdvanceFollowMovement(SpaceEntity entity, SpaceEntity target, double deltaSeconds)
-        {
-            if (target == null)
-            {
-                StopInternal(entity);
-                return;
-            }
-
-            double3 targetPoint = target.Position;
-            double3 separation = targetPoint - entity.Position;
-            double currentDistance = math.length(separation);
-            double desiredRange = math.max(
-                0.0,
-                entity.FollowRange + entity.Stats.Radius + math.max(0.0, target.Stats.Radius));
-            double gap = currentDistance - desiredRange;
-            double targetSpeed = math.length(target.Velocity);
-            double3 towardTarget = EveMath.NormalizeSafe(separation, entity.Direction);
-            double3 desiredDirection = gap > 50.0
-                ? towardTarget
-                : EveMath.NormalizeSafe(target.Velocity, towardTarget);
-            double maxVelocity = entity.Stats.MaxVelocityMs;
-            double desiredSpeed = gap > 50.0
-                ? math.min(maxVelocity, math.max(targetSpeed, math.max(gap * 0.5, maxVelocity * 0.25)))
-                : math.min(maxVelocity, targetSpeed);
-
-            entity.TargetPoint = targetPoint;
-            MovementIntegrator.ApplyDesiredVelocity(entity, desiredDirection, desiredSpeed, deltaSeconds);
-        }
-
-        /// <summary>runtime.js advanceOrbitMovement — orbit as a steering behavior:
-        /// fly the tangent of the orbit plane with a clamped radial correction.</summary>
-        private static void AdvanceOrbitMovement(SpaceEntity entity, SpaceEntity target, double deltaSeconds)
-        {
-            if (target == null)
-            {
-                StopInternal(entity);
-                return;
-            }
-
-            double3 radialVector = entity.Position - target.Position;
-            double3 radialDirection = EveMath.NormalizeSafe(radialVector, EveMath.Perpendicular(entity.Direction));
-            double3 orbitNormal = EveMath.NormalizeSafe(entity.OrbitNormal, EveMath.Perpendicular(radialDirection));
-            if (math.abs(math.dot(orbitNormal, radialDirection)) > 0.95)
-            {
-                orbitNormal = EveMath.Perpendicular(radialDirection);
-            }
-
-            double3 tangentDirection = EveMath.NormalizeSafe(
-                math.cross(orbitNormal, radialDirection) * (entity.OrbitSign >= 0 ? 1.0 : -1.0),
-                entity.Direction);
-            double currentDistance = math.length(radialVector);
-            double desiredDistance = math.max(
-                entity.OrbitDistance + entity.Stats.Radius + math.max(0.0, target.Stats.Radius),
-                entity.Stats.Radius + math.max(0.0, target.Stats.Radius) + 500.0);
-            double radialError = currentDistance - desiredDistance;
-            double3 correction = radialDirection
-                * math.clamp(-radialError / math.max(desiredDistance, 1.0), -0.75, 0.75);
-            double3 desiredDirection = EveMath.NormalizeSafe(tangentDirection + correction, tangentDirection);
-            double maxVelocity = entity.Stats.MaxVelocityMs;
-            double desiredSpeed = math.clamp(
-                math.max(maxVelocity * 0.35, math.abs(radialError) * 0.5),
-                0.0,
-                maxVelocity);
-
-            entity.OrbitNormal = orbitNormal;
-            entity.TargetPoint = target.Position + radialDirection * desiredDistance;
-            MovementIntegrator.ApplyDesiredVelocity(entity, desiredDirection, desiredSpeed, deltaSeconds);
         }
 
         /// <summary>runtime.js advanceMovement WARP branch.</summary>
@@ -232,7 +233,7 @@ namespace EveJs.Movement
             if (entity.PendingWarp != null)
             {
                 // Align phase: fly GOTO toward the warp vector until the gate opens.
-                AdvanceGotoMovement(entity, deltaSeconds);
+                MovementSteering.AdvanceGoto(entity, deltaSeconds);
                 return;
             }
 
@@ -278,8 +279,15 @@ namespace EveJs.Movement
 
         private static bool CanAcceptSubwarpCommand(SpaceEntity entity)
         {
-            // The server rejects subwarp commands while in warp (mode === "WARP").
-            return entity != null && entity.Mode != BallMode.Warp;
+            // The server rejects subwarp commands while in warp or while docking.
+            return entity != null && entity.Mode != BallMode.Warp && entity.PendingDock == null;
+        }
+
+        /// <summary>Target lookup that enforces same-solar-system interaction.</summary>
+        private SpaceEntity GetSameSystemEntity(SpaceEntity entity, long targetEntityId)
+        {
+            SpaceEntity target = GetEntityById(targetEntityId);
+            return target != null && target.SolarSystemId == entity.SolarSystemId ? target : null;
         }
 
         /// <summary>CmdGotoDirection — fly along a heading ("approach direction").</summary>
@@ -321,7 +329,7 @@ namespace EveJs.Movement
         /// <summary>CmdAlignTo — point at (and burn toward) a target entity's position.</summary>
         public bool AlignToEntity(SpaceEntity entity, long targetEntityId)
         {
-            SpaceEntity target = GetEntityById(targetEntityId);
+            SpaceEntity target = entity != null ? GetSameSystemEntity(entity, targetEntityId) : null;
             if (target == null)
             {
                 return false;
@@ -332,7 +340,7 @@ namespace EveJs.Movement
         /// <summary>CmdFollowBall — approach / keep at range.</summary>
         public bool Follow(SpaceEntity entity, long targetEntityId, double rangeMeters)
         {
-            if (!CanAcceptSubwarpCommand(entity) || GetEntityById(targetEntityId) == null)
+            if (!CanAcceptSubwarpCommand(entity) || GetSameSystemEntity(entity, targetEntityId) == null)
             {
                 return false;
             }
@@ -349,7 +357,7 @@ namespace EveJs.Movement
         /// <summary>CmdOrbit — orbit a target at a given range.</summary>
         public bool Orbit(SpaceEntity entity, long targetEntityId, double rangeMeters)
         {
-            SpaceEntity target = GetEntityById(targetEntityId);
+            SpaceEntity target = entity != null ? GetSameSystemEntity(entity, targetEntityId) : null;
             if (!CanAcceptSubwarpCommand(entity) || target == null)
             {
                 return false;
@@ -417,7 +425,7 @@ namespace EveJs.Movement
         /// </summary>
         public bool WarpToPoint(SpaceEntity entity, in double3 destination, double stopDistance = 0.0, double warpSpeedAu = 0.0)
         {
-            if (entity == null || entity.Mode == BallMode.Warp)
+            if (entity == null || entity.Mode == BallMode.Warp || entity.PendingDock != null)
             {
                 return false;
             }
@@ -446,8 +454,8 @@ namespace EveJs.Movement
         /// </summary>
         public bool WarpToEntity(SpaceEntity entity, long targetEntityId, double withinRangeMeters = 0.0)
         {
-            SpaceEntity target = GetEntityById(targetEntityId);
-            if (entity == null || target == null || entity.Mode == BallMode.Warp)
+            SpaceEntity target = entity != null ? GetSameSystemEntity(entity, targetEntityId) : null;
+            if (entity == null || target == null || entity.Mode == BallMode.Warp || entity.PendingDock != null)
             {
                 return false;
             }
@@ -468,6 +476,229 @@ namespace EveJs.Movement
             entity.Direction = EveMath.NormalizeSafe(pendingWarp.TargetPoint - entity.Position, entity.Direction);
             entity.TargetPoint = pendingWarp.TargetPoint;
             entity.TargetEntityId = targetEntityId;
+            return true;
+        }
+
+        // ------------------------------------------------------------------
+        // Damage (combat/damage.js applyDamageToEntity + destruction handling)
+        // ------------------------------------------------------------------
+
+        /// <summary>Apply a damage vector. On structure zero the entity is destroyed:
+        /// EntityDestroyed fires and the entity is removed from space.</summary>
+        public DamageResult ApplyDamage(SpaceEntity entity, in DamageVector damage)
+        {
+            DamageResult result = DamageModel.ApplyDamage(entity, damage);
+            if (result.Success && result.Destroyed)
+            {
+                EntityDestroyed?.Invoke(entity, result);
+                RemoveEntity(entity.Id);
+            }
+            return result;
+        }
+
+        // ------------------------------------------------------------------
+        // Missiles (runtime.js missile launch/advance/teardown, sans FX)
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// Launch a missile from <paramref name="source"/> at a locked target.
+        /// Missiles are FOLLOW balls flying at Stats.MaxVelocityMs with a flight
+        /// time budget; they impact via the swept-sphere test or expire.
+        /// </summary>
+        public SpaceEntity LaunchMissile(
+            SpaceEntity source,
+            long targetEntityId,
+            in ShipMovementStats missileStats,
+            double flightTimeMs,
+            string name = "missile")
+        {
+            SpaceEntity target = source != null ? GetSameSystemEntity(source, targetEntityId) : null;
+            if (target == null)
+            {
+                return null;
+            }
+
+            SpaceEntity missile = AddEntity(
+                EntityKind.Missile,
+                missileStats,
+                source.Position,
+                name,
+                solarSystemId: source.SolarSystemId);
+            missile.Mode = BallMode.Follow;
+            missile.TargetEntityId = targetEntityId;
+            missile.Direction = EveMath.NormalizeSafe(target.Position - source.Position, source.Direction);
+            missile.LaunchedAtMs = NowMs;
+            missile.ExpiresAtMs = NowMs + math.max(0.0, flightTimeMs);
+            return missile;
+        }
+
+        // ------------------------------------------------------------------
+        // Docking (runtime.js acceptDocking / dock tick / buildUndockMovement)
+        // ------------------------------------------------------------------
+
+        /// <summary>runtime.js getShipDockingDistanceToStation.</summary>
+        public static double GetShipDockingDistanceToStation(SpaceEntity ship, SpaceEntity station)
+        {
+            if (ship == null || station == null)
+            {
+                return double.PositiveInfinity;
+            }
+            double interactionRadius = station.Stats.Radius > 0
+                ? station.Stats.Radius
+                : DockingConstants.DefaultStationInteractionRadius;
+            return math.max(
+                0.0,
+                math.distance(ship.Position, station.Position) - ship.Stats.Radius - interactionRadius);
+        }
+
+        public static bool CanShipDockAtStation(SpaceEntity ship, SpaceEntity station)
+        {
+            return GetShipDockingDistanceToStation(ship, station) <= DockingConstants.StationDockingRadius;
+        }
+
+        /// <summary>
+        /// runtime.js acceptDocking — stop the ship and start the 4 s dock sequence.
+        /// On completion DockCompleted fires and the ship leaves space.
+        /// </summary>
+        public bool RequestDock(SpaceEntity ship, long stationId)
+        {
+            SpaceEntity station = ship != null ? GetSameSystemEntity(ship, stationId) : null;
+            if (ship == null
+                || station == null
+                || (station.Kind != EntityKind.Station && station.Kind != EntityKind.Other)
+                || ship.Mode == BallMode.Warp
+                || ship.PendingDock != null)
+            {
+                return false;
+            }
+            if (!CanShipDockAtStation(ship, station))
+            {
+                return false;
+            }
+
+            ship.Mode = BallMode.Stop;
+            ship.SpeedFraction = 0.0;
+            ship.Velocity = double3.zero;
+            ship.TargetPoint = ship.Position;
+            ship.TargetEntityId = 0;
+            ship.PendingDock = new PendingDock
+            {
+                StationId = station.Id,
+                AcceptedAtMs = NowMs,
+                CompleteAtMs = NowMs + DockingConstants.DockAcceptDelayMs,
+            };
+            return true;
+        }
+
+        /// <summary>Where a ship undocking from this station appears.</summary>
+        public static double3 GetStationUndockPosition(SpaceEntity station)
+        {
+            StationGeometry geometry = station.Station;
+            if (geometry != null && geometry.HasExplicitUndockPosition)
+            {
+                return geometry.UndockPosition;
+            }
+            double3 direction = geometry != null
+                ? EveMath.NormalizeSafe(geometry.UndockDirection, MovementConstants.DefaultRight)
+                : MovementConstants.DefaultRight;
+            return station.Position
+                + direction * (station.Stats.Radius + DockingConstants.DefaultStationUndockDistance);
+        }
+
+        /// <summary>
+        /// Spawn a ship undocking from a station: placed at the undock point,
+        /// flying along the undock direction (runtime.js buildUndockMovement).
+        /// </summary>
+        public SpaceEntity UndockShip(
+            long stationId,
+            in ShipMovementStats stats,
+            string name = "",
+            double speedFraction = 1.0)
+        {
+            SpaceEntity station = GetEntityById(stationId);
+            if (station == null)
+            {
+                return null;
+            }
+
+            double3 undockDirection = station.Station != null
+                ? EveMath.NormalizeSafe(station.Station.UndockDirection, MovementConstants.DefaultRight)
+                : MovementConstants.DefaultRight;
+            SpaceEntity ship = AddEntity(
+                EntityKind.Ship,
+                stats,
+                GetStationUndockPosition(station),
+                name,
+                solarSystemId: station.SolarSystemId);
+            ApplyUndockMovement(ship, undockDirection, speedFraction);
+            return ship;
+        }
+
+        /// <summary>runtime.js buildUndockMovement — GOTO along the undock vector from rest.</summary>
+        public static void ApplyUndockMovement(SpaceEntity entity, in double3 direction, double speedFraction = 1.0)
+        {
+            entity.Direction = EveMath.NormalizeSafe(direction, entity.Direction);
+            entity.TargetPoint = entity.Position + entity.Direction * 1.0e16;
+            entity.SpeedFraction = math.clamp(speedFraction, 0.0, MovementConstants.MaxSubwarpSpeedFraction);
+            entity.Mode = BallMode.Goto;
+            entity.Velocity = double3.zero;
+        }
+
+        // ------------------------------------------------------------------
+        // Stargate jumps (CmdStargateJump essentials)
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// Jump through a stargate: requires same system, Stargate kind, surface
+        /// distance within 2500 m. The ship transfers to the destination system
+        /// next to the destination gate; StargateJumped fires.
+        /// </summary>
+        public bool JumpStargate(SpaceEntity ship, long gateId)
+        {
+            SpaceEntity gate = ship != null ? GetSameSystemEntity(ship, gateId) : null;
+            if (ship == null
+                || gate == null
+                || gate.Kind != EntityKind.Stargate
+                || gate.Stargate == null
+                || ship.Mode == BallMode.Warp
+                || ship.PendingDock != null)
+            {
+                return false;
+            }
+
+            double surfaceDistance = math.max(
+                0.0,
+                math.distance(ship.Position, gate.Position) - ship.Stats.Radius - gate.Stats.Radius);
+            if (surfaceDistance > DockingConstants.MaxStargateJumpDistance)
+            {
+                return false;
+            }
+
+            StargateLink link = gate.Stargate;
+            SpaceEntity destinationGate = link.DestinationGateId > 0
+                ? GetEntityById(link.DestinationGateId)
+                : null;
+            double3 arrivalAnchor = destinationGate != null ? destinationGate.Position : link.DestinationPosition;
+            double arrivalRadius = destinationGate != null ? destinationGate.Stats.Radius : 0.0;
+            long destinationSystemId = destinationGate != null
+                ? destinationGate.SolarSystemId
+                : link.DestinationSolarSystemId;
+
+            // Deterministic arrival offset just outside the gate model.
+            double3 offsetDirection = EveMath.Perpendicular(MovementConstants.DefaultUp);
+            double offsetDistance = arrivalRadius + ship.Stats.Radius + DockingConstants.MaxStargateJumpDistance;
+
+            ship.SolarSystemId = destinationSystemId;
+            ship.Position = arrivalAnchor + offsetDirection * offsetDistance;
+            ship.Velocity = double3.zero;
+            ship.Mode = BallMode.Stop;
+            ship.SpeedFraction = 0.0;
+            ship.TargetPoint = ship.Position;
+            ship.TargetEntityId = 0;
+            ship.PendingWarp = null;
+            ship.WarpState = null;
+
+            StargateJumped?.Invoke(ship, gate);
             return true;
         }
     }

@@ -42,6 +42,20 @@ namespace EveJs.Movement.Editor
             }
 
             EditorGUILayout.Space(6);
+            EditorGUILayout.LabelField("Derived Defense", EditorStyles.boldLabel);
+            using (new EditorGUI.IndentLevelScope())
+            {
+                double totalHP = definition.shieldCapacity + definition.armorHP + definition.hullHP;
+                EditorGUILayout.LabelField("Total raw HP", $"{totalHP:0}");
+                if (definition.shieldCapacity > 0 && definition.shieldRechargeRateMs > 0)
+                {
+                    // Peak passive regen at 25% shield: 2.5 * capacity / rechargeSeconds.
+                    double peakRegen = 2.5 * definition.shieldCapacity / (definition.shieldRechargeRateMs / 1000.0);
+                    EditorGUILayout.LabelField("Peak shield regen", $"{peakRegen:0.##} HP/s (at 25%)");
+                }
+            }
+
+            EditorGUILayout.Space(6);
             EditorGUILayout.LabelField("Warp Time Preview", EditorStyles.boldLabel);
             using (new EditorGUI.IndentLevelScope())
             {

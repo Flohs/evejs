@@ -23,6 +23,9 @@ namespace EveJs.Movement.Unity
         [Tooltip("Spawn the simulation entity at this transform's position (converted through the floating origin).")]
         public bool spawnAtTransformPosition = true;
 
+        [Tooltip("Solar system this entity spawns in. Entities only interact within the same system.")]
+        public long solarSystemId;
+
         [Tooltip("If the definition has a model prefab and this object has no children, instantiate the model as a child.")]
         public bool autoInstantiateModel = true;
 
@@ -91,13 +94,19 @@ namespace EveJs.Movement.Unity
                 ? definition.displayName
                 : gameObject.name;
 
-            Entity = world.AddEntity(kind, stats, simPosition, entityName);
+            Entity = world.AddEntity(kind, stats, simPosition, entityName, solarSystemId);
+            if (definition != null)
+            {
+                Entity.Damage = definition.ToDamageProfile();
+            }
 
             if (autoInstantiateModel && definition != null && definition.modelPrefab != null && transform.childCount == 0)
             {
                 Instantiate(definition.modelPrefab, transform);
             }
         }
+
+        private bool _viewVisible = true;
 
         private void LateUpdate()
         {
@@ -106,6 +115,8 @@ namespace EveJs.Movement.Unity
                 return;
             }
 
+            UpdateSystemVisibility();
+
             if (SpaceWorld.Instance.TryGetInterpolatedState(Entity.Id, out double3 position, out double3 direction))
             {
                 Vector3 worldPosition = FloatingOrigin.SimToWorld(position);
@@ -113,6 +124,25 @@ namespace EveJs.Movement.Unity
                 transform.SetPositionAndRotation(
                     worldPosition,
                     forward.sqrMagnitude > 0.0001f ? Quaternion.LookRotation(forward, Vector3.up) : transform.rotation);
+            }
+        }
+
+        /// <summary>Hide the model (children) when this entity is in a different
+        /// solar system than the camera focus.</summary>
+        private void UpdateSystemVisibility()
+        {
+            SpaceEntity focusEntity = FloatingOrigin.Instance != null && FloatingOrigin.Instance.Focus != null
+                ? FloatingOrigin.Instance.Focus.Entity
+                : null;
+            bool visible = focusEntity == null || focusEntity.SolarSystemId == Entity.SolarSystemId;
+            if (visible == _viewVisible)
+            {
+                return;
+            }
+            _viewVisible = visible;
+            for (int i = 0; i < transform.childCount; i++)
+            {
+                transform.GetChild(i).gameObject.SetActive(visible);
             }
         }
 
@@ -185,6 +215,40 @@ namespace EveJs.Movement.Unity
         {
             return Entity != null && target?.Entity != null && Sim != null
                 && Sim.WarpToEntity(Entity, target.Entity.Id, withinRangeMeters);
+        }
+
+        /// <summary>Request docking at a station (CmdDock). Completes after 4 s;
+        /// listen to SpaceWorld.Instance.Simulation.DockCompleted.</summary>
+        public bool Dock(ShipEntity station)
+        {
+            return Entity != null && station?.Entity != null && Sim != null
+                && Sim.RequestDock(Entity, station.Entity.Id);
+        }
+
+        /// <summary>Jump through a stargate (CmdStargateJump); must be within 2500 m.</summary>
+        public bool JumpGate(ShipEntity gate)
+        {
+            return Entity != null && gate?.Entity != null && Sim != null
+                && Sim.JumpStargate(Entity, gate.Entity.Id);
+        }
+
+        /// <summary>Launch a missile at a target. The SpaceWorld auto-spawns a view for it.</summary>
+        public SpaceEntity FireMissileAt(ShipEntity target, in ShipMovementStats missileStats, double flightTimeMs)
+        {
+            if (Entity == null || target?.Entity == null || Sim == null)
+            {
+                return null;
+            }
+            return Sim.LaunchMissile(Entity, target.Entity.Id, missileStats, flightTimeMs);
+        }
+
+        /// <summary>Apply damage to this entity's health pools (fires
+        /// SpaceWorld.Instance.Simulation.EntityDestroyed on structure zero).</summary>
+        public DamageResult TakeDamage(in DamageVector damage)
+        {
+            return Entity != null && Sim != null
+                ? Sim.ApplyDamage(Entity, damage)
+                : default;
         }
     }
 }

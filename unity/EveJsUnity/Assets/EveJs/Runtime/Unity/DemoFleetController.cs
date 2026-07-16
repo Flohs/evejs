@@ -14,6 +14,7 @@ namespace EveJs.Movement.Unity
     ///   2  everyone approaches the focus ship
     ///   3  everyone warps to a point ~5 AU out
     ///   4  everyone stops
+    ///   5  every ship fires a missile at the focus ship
     /// </summary>
     public class DemoFleetController : MonoBehaviour
     {
@@ -154,6 +155,25 @@ namespace EveJs.Movement.Unity
                     ship.Stop();
                 }
                 Debug.Log("Fleet: stop");
+            }
+            else if (Input.GetKeyDown(KeyCode.Alpha5))
+            {
+                var missileStats = new ShipMovementStats
+                {
+                    MassKg = 1_000,
+                    InertiaModifier = 0.01,
+                    MaxVelocityMs = 4_000,
+                    Radius = 5,
+                };
+                int launched = 0;
+                foreach (ShipEntity ship in _spawned)
+                {
+                    if (ship != focusShip && ship.FireMissileAt(focusShip, missileStats, 15_000) != null)
+                    {
+                        launched++;
+                    }
+                }
+                Debug.Log($"Fleet: {launched} missiles fired at focus");
             }
         }
     }

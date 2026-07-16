@@ -68,6 +68,30 @@ namespace EveJs.Movement.Unity
         [Min(0.1f)]
         public double signatureRadiusMeters = 35;
 
+        [Header("Defense (dogma attributes)")]
+        [Tooltip("Shield hitpoints (dogma: shieldCapacity). 0 = no shield layer.")]
+        [Min(0f)]
+        public double shieldCapacity = 450;
+
+        [Tooltip("Shield recharge time in milliseconds (dogma: shieldRechargeRate).")]
+        [Min(0f)]
+        public double shieldRechargeRateMs = 625_000;
+
+        [Tooltip("Armor hitpoints (dogma: armorHP).")]
+        [Min(0f)]
+        public double armorHP = 450;
+
+        [Tooltip("Structure/hull hitpoints (dogma: hp).")]
+        [Min(0f)]
+        public double hullHP = 400;
+
+        [Tooltip("Shield resonances per damage type (1 = no resist, 0.5 = 50% resist).")]
+        public LayerResonances shieldResonances = LayerResonances.NoResists;
+
+        public LayerResonances armorResonances = LayerResonances.NoResists;
+
+        public LayerResonances structureResonances = LayerResonances.NoResists;
+
         /// <summary>The engine-agnostic stats struct consumed by the simulation.</summary>
         public ShipMovementStats ToMovementStats()
         {
@@ -79,6 +103,21 @@ namespace EveJs.Movement.Unity
                 WarpSpeedAu = warpSpeedAu,
                 Radius = radiusMeters,
                 SignatureRadius = signatureRadiusMeters,
+            };
+        }
+
+        /// <summary>Health pools and resists consumed by the damage model.</summary>
+        public DamageProfile ToDamageProfile()
+        {
+            return new DamageProfile
+            {
+                ShieldCapacity = shieldCapacity,
+                ArmorHP = armorHP,
+                StructureHP = hullHP,
+                ShieldRechargeRateMs = shieldRechargeRateMs,
+                ShieldResonances = shieldResonances,
+                ArmorResonances = armorResonances,
+                StructureResonances = structureResonances,
             };
         }
 
