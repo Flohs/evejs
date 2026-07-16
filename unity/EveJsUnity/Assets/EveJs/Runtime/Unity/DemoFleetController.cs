@@ -15,6 +15,8 @@ namespace EveJs.Movement.Unity
     ///   3  everyone warps to a point ~5 AU out
     ///   4  everyone stops
     ///   5  every ship fires a missile at the focus ship
+    ///   6  spawn a hostile NPC squad 30 km out (they engage the focus ship)
+    ///   7  toggle MWD on the focus ship
     /// </summary>
     public class DemoFleetController : MonoBehaviour
     {
@@ -175,6 +177,43 @@ namespace EveJs.Movement.Unity
                 }
                 Debug.Log($"Fleet: {launched} missiles fired at focus");
             }
+            else if (Input.GetKeyDown(KeyCode.Alpha6))
+            {
+                ShipDefinition hull = database != null ? database.GetByName("Rifter") : null;
+                for (int i = 0; i < 5; i++)
+                {
+                    Vector3 spawnAt = focusShip.transform.position
+                        + Quaternion.Euler(0, i * 72f, 0) * Vector3.forward * 30_000f;
+                    ShipEntity npc = Spawn(hull != null ? hull : focusShip.definition, spawnAt);
+                    npc.name = $"NPC {npc.name}";
+                    npc.gameObject.AddComponent<NpcShipController>();
+                }
+                Debug.Log("Spawned 5 hostile NPCs 30 km out");
+            }
+            else if (Input.GetKeyDown(KeyCode.Alpha7))
+            {
+                if (_focusMwd == null)
+                {
+                    _focusMwd = new ShipEffect
+                    {
+                        Kind = ShipEffectKind.Microwarpdrive,
+                        SpeedFactorPercent = 505,
+                        SpeedBoostFactor = 1_500_000,
+                        MassAdditionKg = 500_000,
+                        SignatureRadiusBonusPercent = 450,
+                    };
+                    SpaceWorld.Instance.Simulation.ApplyEffect(focusShip.Entity, _focusMwd);
+                    Debug.Log($"MWD ON: {focusShip.Entity.Stats.MaxVelocityMs:0} m/s");
+                }
+                else
+                {
+                    SpaceWorld.Instance.Simulation.RemoveEffect(focusShip.Entity, _focusMwd);
+                    _focusMwd = null;
+                    Debug.Log($"MWD OFF: {focusShip.Entity.Stats.MaxVelocityMs:0} m/s");
+                }
+            }
         }
+
+        private ShipEffect _focusMwd;
     }
 }

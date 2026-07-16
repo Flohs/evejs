@@ -51,6 +51,37 @@ namespace EveJs.Movement
         public IReadOnlyList<SpaceEntity> Entities => _entities;
 
         private readonly List<SpaceEntity> _pendingRemovals = new List<SpaceEntity>();
+        private readonly List<NpcPilot> _pilots = new List<NpcPilot>();
+
+        public IReadOnlyList<NpcPilot> Pilots => _pilots;
+
+        /// <summary>Attach an NPC pilot; it is updated at the start of every tick
+        /// and removed automatically when its ship no longer exists.</summary>
+        public void AddPilot(NpcPilot pilot)
+        {
+            if (pilot != null && !_pilots.Contains(pilot))
+            {
+                _pilots.Add(pilot);
+            }
+        }
+
+        public bool RemovePilot(NpcPilot pilot)
+        {
+            return _pilots.Remove(pilot);
+        }
+
+        /// <summary>True when the entity is flown by a registered NPC pilot.</summary>
+        public bool IsNpcControlled(long entityId)
+        {
+            for (int i = 0; i < _pilots.Count; i++)
+            {
+                if (_pilots[i].EntityId == entityId)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
 
         public SpaceEntity GetEntityById(long id)
         {
@@ -83,6 +114,7 @@ namespace EveJs.Movement
                 TargetPoint = position,
                 OrbitNormal = EveMath.Perpendicular(MovementConstants.DefaultRight),
                 SolarSystemId = solarSystemId,
+                BaseStats = stats,
             };
             _entitiesById.Add(id, entity);
             _entities.Add(entity);
@@ -112,6 +144,16 @@ namespace EveJs.Movement
             deltaMs = math.max(deltaMs, 0.0);
             NowMs += deltaMs;
             double deltaSeconds = deltaMs / 1000.0;
+
+            for (int i = _pilots.Count - 1; i >= 0; i--)
+            {
+                NpcPilot pilot = _pilots[i];
+                pilot.Update(this);
+                if (!pilot.IsActive)
+                {
+                    _pilots.RemoveAt(i);
+                }
+            }
 
             for (int i = 0; i < _entities.Count; i++)
             {
@@ -172,6 +214,10 @@ namespace EveJs.Movement
                 SpaceEntity target = GetEntityById(missile.TargetEntityId);
                 _pendingRemovals.Add(missile);
                 MissileImpacted?.Invoke(missile, target);
+                if (target != null && missile.MissilePayload.Sum > 0.0)
+                {
+                    ApplyDamage(target, missile.MissilePayload);
+                }
                 return;
             }
 
@@ -425,7 +471,7 @@ namespace EveJs.Movement
         /// </summary>
         public bool WarpToPoint(SpaceEntity entity, in double3 destination, double stopDistance = 0.0, double warpSpeedAu = 0.0)
         {
-            if (entity == null || entity.Mode == BallMode.Warp || entity.PendingDock != null)
+            if (entity == null || entity.Mode == BallMode.Warp || entity.PendingDock != null || entity.IsWarpScrambled)
             {
                 return false;
             }
@@ -455,7 +501,8 @@ namespace EveJs.Movement
         public bool WarpToEntity(SpaceEntity entity, long targetEntityId, double withinRangeMeters = 0.0)
         {
             SpaceEntity target = entity != null ? GetSameSystemEntity(entity, targetEntityId) : null;
-            if (entity == null || target == null || entity.Mode == BallMode.Warp || entity.PendingDock != null)
+            if (entity == null || target == null || entity.Mode == BallMode.Warp
+                || entity.PendingDock != null || entity.IsWarpScrambled)
             {
                 return false;
             }
@@ -510,7 +557,8 @@ namespace EveJs.Movement
             long targetEntityId,
             in ShipMovementStats missileStats,
             double flightTimeMs,
-            string name = "missile")
+            string name = "missile",
+            in DamageVector payload = default)
         {
             SpaceEntity target = source != null ? GetSameSystemEntity(source, targetEntityId) : null;
             if (target == null)
@@ -529,7 +577,54 @@ namespace EveJs.Movement
             missile.Direction = EveMath.NormalizeSafe(target.Position - source.Position, source.Direction);
             missile.LaunchedAtMs = NowMs;
             missile.ExpiresAtMs = NowMs + math.max(0.0, flightTimeMs);
+            missile.MissilePayload = payload;
             return missile;
+        }
+
+        // ------------------------------------------------------------------
+        // Effects (ModifierPipeline: prop mods, webs, scramblers)
+        // ------------------------------------------------------------------
+
+        /// <summary>Apply an effect and recompute effective stats. A warp scramble
+        /// aborts an align-phase warp (active warp is not interrupted, like EVE).</summary>
+        public void ApplyEffect(SpaceEntity entity, ShipEffect effect)
+        {
+            if (entity == null || effect == null)
+            {
+                return;
+            }
+            entity.Effects.Add(effect);
+            ModifierPipeline.RecomputeEffectiveStats(entity);
+            if (entity.IsWarpScrambled && entity.PendingWarp != null)
+            {
+                entity.PendingWarp = null;
+                StopInternal(entity);
+            }
+        }
+
+        public bool RemoveEffect(SpaceEntity entity, ShipEffect effect)
+        {
+            if (entity == null || effect == null || !entity.Effects.Remove(effect))
+            {
+                return false;
+            }
+            ModifierPipeline.RecomputeEffectiveStats(entity);
+            return true;
+        }
+
+        /// <summary>Remove all effects applied by a given source (e.g. attacker died).</summary>
+        public int RemoveEffectsFromSource(SpaceEntity entity, long sourceEntityId)
+        {
+            if (entity == null)
+            {
+                return 0;
+            }
+            int removed = entity.Effects.RemoveAll(e => e != null && e.SourceEntityId == sourceEntityId);
+            if (removed > 0)
+            {
+                ModifierPipeline.RecomputeEffectiveStats(entity);
+            }
+            return removed;
         }
 
         // ------------------------------------------------------------------

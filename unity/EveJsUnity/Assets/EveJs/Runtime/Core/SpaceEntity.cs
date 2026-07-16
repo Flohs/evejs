@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using Unity.Mathematics;
 
 namespace EveJs.Movement
@@ -13,7 +14,21 @@ namespace EveJs.Movement
         public long Id;
         public string Name = string.Empty;
         public EntityKind Kind = EntityKind.Ship;
+
+        /// <summary>EFFECTIVE stats used by the simulation (base + active effects).
+        /// Recomputed by ModifierPipeline whenever effects change.</summary>
         public ShipMovementStats Stats = ShipMovementStats.Default;
+
+        /// <summary>Unmodified hull stats. Effects never mutate these.</summary>
+        public ShipMovementStats BaseStats = ShipMovementStats.Default;
+
+        /// <summary>Active propulsion/web/scramble effects (see ModifierPipeline).</summary>
+        public readonly List<ShipEffect> Effects = new List<ShipEffect>();
+
+        /// <summary>Total warp scramble strength currently applied.</summary>
+        public double WarpScrambleStrength => ModifierPipeline.GetWarpScrambleStrength(this);
+
+        public bool IsWarpScrambled => WarpScrambleStrength > 0.0;
 
         /// <summary>Solar system this entity lives in. Entities only interact
         /// (target, orbit, follow, dock, warp-to) within the same system.</summary>
@@ -74,6 +89,9 @@ namespace EveJs.Movement
         public bool PendingGeometryImpact;
         public double PendingGeometryImpactAtMs;
         public double3 PendingGeometryImpactPosition;
+
+        /// <summary>Damage applied to the target when this missile's impact resolves.</summary>
+        public DamageVector MissilePayload;
 
         /// <summary>Convenience: |velocity| in m/s.</summary>
         public double CurrentSpeed => math.length(Velocity);
